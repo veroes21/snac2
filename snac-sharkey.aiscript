@@ -1,0 +1,506 @@
+// ============================================================
+// snac-sharkey.aiscript
+// Behaviour of the snac2 Sharkey userscript, written in AiScript.
+//
+// This is the file to edit to change what the userscript does.
+// After an edit, run the "Build snac-sharkey userscript" GitHub
+// Action (or `node userscript/build-userscript.mjs`) to make a
+// new snac-sharkey.user.js with this script inside.
+//
+// AiScript cannot touch the DOM by itself. All page access goes
+// through the small "Snac:" bridge that the userscript adds:
+//
+//   Snac:query(sel, root)      first matching element, or 0
+//   Snac:queryAll(sel, root)   array of matching elements
+//   Snac:click(el)             click an element
+//   Snac:text(el)              text of an element, or value of a field
+//   Snac:setText(el, value)    set text, or value of a field
+//   Snac:attr(el, name)        attribute value, "" when missing
+//   Snac:setAttr(el, name, v)  set attribute, "" removes it
+//   Snac:on(el, event, fn)     call fn(target) when the event fires
+//   Snac:create(tag, text)     make a new element (not yet in the page)
+//   Snac:append(parent, child) append child to parent
+//   Snac:place(ref, node)      insert node before ref
+//   Snac:after(ref, node)      insert node after ref
+//   Snac:prev(el)              previous element sibling, or 0
+//   Snac:closest(el, sel)      nearest parent (or self) that matches
+//   Snac:submit(form, input)   send the form in the background
+//   Snac:observe(fn)           call fn after the page changes
+//   Snac:onReady(fn)           call fn when the page is ready
+//   Snac:storageRead(key)      read local storage ("" when unset)
+//   Snac:storageWrite(key, v)  write local storage
+//   Snac:path()                current path, for example "/admin"
+//   Snac:url(path)             absolute URL for a path
+//   Snac:pathOf(url)           path part of a URL or link href
+//   Snac:copy(text)            copy text (true when it worked)
+//
+// "root" is 0 for the whole document. Elements and 0 are plain
+// numbers (handles); never show them to the user.
+// ============================================================
+
+// Local storage key for the theme choice: "system", "light" or "dark".
+let THEME_KEY = "snac-ux-theme"
+
+// The real snac2 action buttons (from html.c, html_button()).
+let ACTION_SELECTOR = "input.snac-btn-like, input.snac-btn-unlike, input.snac-btn-boost, input.snac-btn-unboost, input.snac-btn-bookmark, input.snac-btn-unbookmark, input.snac-btn-follow, input.snac-btn-unfollow"
+
+// Posts and replies. html_entry() puts an anchor <a name="<md5>_entry">
+// right before each one.
+let ENTRY_SELECTOR = ".snac-post, .snac-child"
+
+// Current theme mode. "system" means follow the operating system.
+var themeMode = "system"
+
+// ------------------------------------------------------------
+// Small helpers
+// ------------------------------------------------------------
+
+@hasClass(el, name) {
+  Snac:attr(el, "class").split(" ").incl(name)
+}
+
+@addClass(el, name) {
+  if (!hasClass(el, name)) {
+    let cls = Snac:attr(el, "class")
+    if (cls == "") {
+      Snac:setAttr(el, "class", name)
+    } else {
+      Snac:setAttr(el, "class", `{cls} {name}`)
+    }
+  }
+}
+
+@removeClass(el, name) {
+  let cls = Snac:attr(el, "class")
+  if (cls != "") {
+    let parts = cls.split(" ")
+    let keep = []
+    each let p, parts {
+      if (p != "" && p != name) {
+        keep.push(p)
+      }
+    }
+    Snac:setAttr(el, "class", keep.join(" "))
+  }
+}
+
+// Elements we already changed get this attribute, so the code can
+// run again (after page changes) without doing the same work twice.
+@isDone(el) {
+  Snac:attr(el, "data-snac-ux") != ""
+}
+
+@markDone(el) {
+  Snac:setAttr(el, "data-snac-ux", "1")
+}
+
+// ------------------------------------------------------------
+// Theme toggle: light, dark, follow system
+// The Stylus style reads html[data-snac-theme="light"|"dark"].
+// When the mode is "system" the attribute is removed.
+// ------------------------------------------------------------
+
+@themeApply() {
+  let html = Snac:query("html", 0)
+  if (html != 0) {
+    if (themeMode == "system") {
+      Snac:setAttr(html, "data-snac-theme", "")
+    } else {
+      Snac:setAttr(html, "data-snac-theme", themeMode)
+    }
+  }
+}
+
+@themeNext(mode) {
+  if (mode == "system") {
+    "light"
+  } else {
+    if (mode == "light") {
+      "dark"
+    } else {
+      "system"
+    }
+  }
+}
+
+@themeIcon(mode) {
+  if (mode == "light") {
+    "☀"
+  } else {
+    if (mode == "dark") {
+      "☾"
+    } else {
+      "◐"
+    }
+  }
+}
+
+@themeUpdateButton(btn) {
+  let label = `Theme: {themeMode}`
+  Snac:setText(btn, themeIcon(themeMode))
+  Snac:setAttr(btn, "aria-label", label)
+  Snac:setAttr(btn, "title", label)
+}
+
+@ensureThemeButton() {
+  if (Snac:query("button.snac-ux-theme", 0) == 0) {
+    let btn = Snac:create("button", "")
+    Snac:setAttr(btn, "type", "button")
+    Snac:setAttr(btn, "class", "snac-ux-theme")
+    themeUpdateButton(btn)
+
+    // Put the button at the end of the top nav. On pages without a
+    // nav (welcome page), put it at the end of the page body.
+    let nav = Snac:query("nav.snac-top-nav", 0)
+    if (nav != 0) {
+      Snac:append(nav, btn)
+    } else {
+      let body = Snac:query("body", 0)
+      if (body != 0) {
+        Snac:append(body, btn)
+      }
+    }
+
+    Snac:on(btn, "click", @(target) {
+      themeMode = themeNext(themeMode)
+      Snac:storageWrite(THEME_KEY, themeMode)
+      themeApply()
+      themeUpdateButton(btn)
+    })
+  }
+}
+
+// ------------------------------------------------------------
+// 1. Active nav item
+// snac2 links look like /admin (public), /admin/admin (private),
+// /admin/notifications, /admin/people, /admin/instance.
+// The longest link path that matches the current path wins.
+// ------------------------------------------------------------
+
+@navMark() {
+  let cur = Snac:path()
+  let links = Snac:queryAll("nav.snac-top-nav > a", 0)
+  var best = 0
+  var bestLen = -1
+
+  each let a, links {
+    removeClass(a, "snac-ux-active")
+    Snac:setAttr(a, "aria-current", "")
+
+    let href = Snac:attr(a, "href")
+    if (href != "") {
+      let lp = Snac:pathOf(href)
+      var hit = false
+      if (cur == lp) {
+        hit = true
+      } else {
+        if (lp.len > 1 && cur.starts_with(`{lp}/`)) {
+          hit = true
+        }
+      }
+      if (hit) {
+        if (lp.len > bestLen) {
+          best = a
+          bestLen = lp.len
+        }
+      }
+    }
+  }
+
+  if (best != 0) {
+    addClass(best, "snac-ux-active")
+    Snac:setAttr(best, "aria-current", "page")
+  }
+}
+
+// ------------------------------------------------------------
+// 2. Icon buttons for like, boost, bookmark and follow
+// The real snac2 buttons are <input type="submit" name="action">
+// inside forms. CSS cannot add an icon to an input, so we keep
+// the input in the form (visually clipped, still submitted) and
+// put a real <button> next to it. The button clicks the input.
+// ------------------------------------------------------------
+
+@actionOfClass(cls) {
+  if (cls.incl("snac-btn-unlike")) { "unlike" }
+  else { if (cls.incl("snac-btn-like")) { "like" }
+  else { if (cls.incl("snac-btn-unboost")) { "unboost" }
+  else { if (cls.incl("snac-btn-boost")) { "boost" }
+  else { if (cls.incl("snac-btn-unbookmark")) { "unbookmark" }
+  else { if (cls.incl("snac-btn-bookmark")) { "bookmark" }
+  else { if (cls.incl("snac-btn-unfollow")) { "unfollow" }
+  else { if (cls.incl("snac-btn-follow")) { "follow" }
+  else { "" } } } } } } } }
+}
+
+@labelFor(action) {
+  if (action == "like") { "Like" }
+  else { if (action == "unlike") { "Unlike" }
+  else { if (action == "boost") { "Boost" }
+  else { if (action == "unboost") { "Unboost" }
+  else { if (action == "bookmark") { "Bookmark" }
+  else { if (action == "unbookmark") { "Unbookmark" }
+  else { if (action == "follow") { "Follow" }
+  else { if (action == "unfollow") { "Unfollow" }
+  else { "" } } } } } } } }
+}
+
+@iconFor(action) {
+  if (action == "like") { "♡" }
+  else { if (action == "unlike") { "♥" }
+  else { if (action == "boost" || action == "unboost") { "⇄" }
+  else { if (action == "bookmark" || action == "unbookmark") { "🔖" }
+  else { if (action == "follow") { "＋" }
+  else { if (action == "unfollow") { "✓" }
+  else { "" } } } } } }
+}
+
+// Active state: the action is already done (unlike, unboost, ...).
+@isActiveAction(action) {
+  action == "unlike" || action == "unboost" || action == "unbookmark" || action == "unfollow"
+}
+
+// The action that undoes the given action.
+@toggleOf(action) {
+  if (action == "like") { "unlike" }
+  else { if (action == "unlike") { "like" }
+  else { if (action == "boost") { "unboost" }
+  else { if (action == "unboost") { "boost" }
+  else { if (action == "bookmark") { "unbookmark" }
+  else { if (action == "unbookmark") { "bookmark" }
+  else { if (action == "follow") { "unfollow" }
+  else { if (action == "unfollow") { "follow" }
+  else { "" } } } } } } } }
+}
+
+// Write the action state onto the hidden input, keeping its form
+// fields and the "Group" suffix that snac2 uses for group follows.
+@setInputState(input, action) {
+  let label = labelFor(action)
+  if (Snac:attr(input, "value").incl("Group")) {
+    label = `{label} Group`
+  }
+  Snac:setText(input, label)
+  Snac:setAttr(input, "class", `snac-btn-{action} snac-ux-proxy`)
+}
+
+// Update the visible icon button to match an action.
+@applyButton(btn, action) {
+  let label = labelFor(action)
+  var cls = `snac-ux-icon-btn snac-ux-{action}`
+  if (isActiveAction(action)) {
+    cls = `{cls} snac-ux-on`
+  }
+  Snac:setAttr(btn, "class", cls)
+  Snac:setAttr(btn, "data-action", action)
+  Snac:setAttr(btn, "aria-label", label)
+  Snac:setAttr(btn, "title", label)
+  Snac:setText(btn, iconFor(action))
+}
+
+// Called when an icon button is clicked. For like, unlike, boost,
+// unboost, bookmark, unbookmark, follow and unfollow we send the
+// form in the background, then update the button. If the background
+// send fails, the bridge does a normal submit instead.
+@onAction(btn, input, form) {
+  let action = Snac:attr(btn, "data-action")
+  if (form != 0) {
+    Snac:setAttr(btn, "disabled", "disabled")
+    let ok = Snac:submit(form, input)
+    if (ok) {
+      let next = toggleOf(action)
+      if (next != "") {
+        setInputState(input, next)
+        applyButton(btn, next)
+      }
+    }
+    Snac:setAttr(btn, "disabled", "")
+  } else {
+    Snac:click(input)
+  }
+}
+
+@enhanceInputs() {
+  let inputs = Snac:queryAll(ACTION_SELECTOR, 0)
+  each let input, inputs {
+    if (!isDone(input)) {
+      markDone(input)
+      let action = actionOfClass(Snac:attr(input, "class"))
+      if (action != "") {
+        // Keep the input in the form; only clip it visually.
+        addClass(input, "snac-ux-proxy")
+        Snac:setAttr(input, "tabindex", "-1")
+        Snac:setAttr(input, "aria-hidden", "true")
+
+        let form = Snac:closest(input, "form")
+        let btn = Snac:create("button", "")
+        Snac:setAttr(btn, "type", "button")
+        applyButton(btn, action)
+        Snac:place(input, btn)
+
+        Snac:on(btn, "click", @(target) {
+          onAction(btn, input, form)
+        })
+      }
+    }
+  }
+}
+
+// Reply is a <details><summary>Reply...</summary> that opens the
+// reply form. Give the summary a small icon; the click behaviour
+// stays the native <details> toggle.
+@enhanceReplies() {
+  let sums = Snac:queryAll(".snac-controls details > summary", 0)
+  each let s, sums {
+    if (!isDone(s)) {
+      if (Snac:text(s).incl("Reply")) {
+        markDone(s)
+        addClass(s, "snac-ux-icon-summary")
+        Snac:setText(s, "↩")
+        Snac:setAttr(s, "aria-label", "Reply")
+        Snac:setAttr(s, "title", "Reply")
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------
+// 4. Live character counter in the compose box
+// Works for the "New Post..." box and for reply and edit boxes
+// (every textarea.snac-textarea named "content").
+// ------------------------------------------------------------
+
+@updateCounter(ta, counter) {
+  let n = Snac:text(ta).len
+  Snac:setText(counter, `{n}`)
+}
+
+@enhanceCompose() {
+  let areas = Snac:queryAll("textarea.snac-textarea", 0)
+  each let ta, areas {
+    if (!isDone(ta) && Snac:attr(ta, "name") == "content") {
+      markDone(ta)
+      let counter = Snac:create("span", "0")
+      Snac:setAttr(counter, "class", "snac-ux-counter")
+      Snac:setAttr(counter, "aria-live", "polite")
+      Snac:setAttr(counter, "title", "Characters")
+      Snac:after(ta, counter)
+      Snac:on(ta, "input", @(target) {
+        updateCounter(ta, counter)
+      })
+      updateCounter(ta, counter)
+    }
+  }
+}
+
+// ------------------------------------------------------------
+// 6. Double-click a post to like it, and copy-link button
+// ------------------------------------------------------------
+
+@copyLink(id, btn) {
+  let cur = Snac:path()
+  let parts = cur.split("/")
+  if (parts.len >= 2) {
+    let actor = parts[1]
+    if (actor != "") {
+      let link = Snac:url(`/{actor}/p/{id}`)
+      let ok = Snac:copy(link)
+      if (ok) {
+        Snac:setText(btn, "✓")
+        Snac:setAttr(btn, "title", "Link copied")
+        Snac:setAttr(btn, "aria-label", "Link copied")
+      }
+    }
+  }
+}
+
+// Double-click on the post body (not on a link, button or form field).
+// If the post has a like icon button, click it. Otherwise click the
+// real like input, which does a normal submit.
+@onEntryDblClick(entry, target) {
+  if (target != 0) {
+    let owner = Snac:closest(target, ENTRY_SELECTOR)
+    if (owner == entry) {
+      let interactive = Snac:closest(target, "a, button, input, textarea, select, summary, label")
+      if (interactive == 0) {
+        let btn = Snac:query("button.snac-ux-like, button.snac-ux-unlike", entry)
+        if (btn != 0) {
+          Snac:click(btn)
+        } else {
+          let input = Snac:query("input.snac-btn-like, input.snac-btn-unlike", entry)
+          if (input != 0) {
+            Snac:click(input)
+          }
+        }
+      }
+    }
+  }
+}
+
+@enhancePosts() {
+  let entries = Snac:queryAll(ENTRY_SELECTOR, 0)
+  each let entry, entries {
+    if (!isDone(entry)) {
+      markDone(entry)
+
+      Snac:on(entry, "dblclick", @(target) {
+        onEntryDblClick(entry, target)
+      })
+
+      // The previous sibling of each post is <a name="<md5>_entry">.
+      let anchor = Snac:prev(entry)
+      if (anchor != 0) {
+        let name = Snac:attr(anchor, "name")
+        if (name.ends_with("_entry")) {
+          let id = name.replace("_entry", "")
+          if (id.len == 32) {
+            let controls = Snac:query(".snac-controls", entry)
+            if (controls != 0) {
+              let btn = Snac:create("button", "🔗")
+              Snac:setAttr(btn, "type", "button")
+              Snac:setAttr(btn, "class", "snac-ux-icon-btn snac-ux-copy")
+              Snac:setAttr(btn, "aria-label", "Copy link")
+              Snac:setAttr(btn, "title", "Copy link")
+              Snac:append(controls, btn)
+              Snac:on(btn, "click", @(target) {
+                copyLink(id, btn)
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------
+// Run everything, then again after the page changes.
+// Every step is safe to call more than once.
+// ------------------------------------------------------------
+
+@enhanceAll() {
+  navMark()
+  enhanceInputs()
+  enhanceReplies()
+  enhanceCompose()
+  enhancePosts()
+  ensureThemeButton()
+}
+
+Snac:onReady(@() {
+  let saved = Snac:storageRead(THEME_KEY)
+  if (saved == "light") {
+    themeMode = "light"
+  } else {
+    if (saved == "dark") {
+      themeMode = "dark"
+    } else {
+      themeMode = "system"
+    }
+  }
+  themeApply()
+  enhanceAll()
+  Snac:observe(@() {
+    enhanceAll()
+  })
+})
