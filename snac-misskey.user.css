@@ -215,7 +215,7 @@ summary::-webkit-details-marker { display: none; }
 .snac-top-nav > a[href$="/admin"]:not([href$="/admin/admin"])::before { content: "\2302"; } /* house */
 .snac-top-nav > a[href$="/admin/admin"]::before { content: "\2726"; }                     /* star */
 .snac-top-nav > a[href$="/notifications"]::before { content: "\2709"; }                  /* envelope */
-.snac-top-nav > a[href$="/people"]::before { content: "\231A"; }                         /* smile */
+.snac-top-nav > a[href$="/people"]::before { content: "\263A"; }                         /* smile */
 .snac-top-nav > a[href$="/instance"]::before { content: "\25CE"; }                       /* circle */
 .snac-top-nav > a[href$=".rss"]::before { content: "\224B"; }                            /* waves */
 
