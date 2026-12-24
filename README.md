@@ -78,5 +78,18 @@ from URL** and this raw link:
 ## Docker image
 
 `Dockerfile` and `docker-entrypoint.sh` build `ghcr.io/veroes21/snac2`. The
-entrypoint reads `TZ`, `SNAC_DOMAIN`, `SNAC_ADMIN_USER` and
-`SNAC_ADMIN_PASSWORD`, and stores data in `/data`.
+entrypoint stores data in `/data` (snac base directory `/data/data`) and reads:
+
+- `TZ` - optional time zone.
+- `SNAC_DOMAIN` - host name for first boot (default `snac.local`).
+- `SNAC_ADMIN_USER` - admin user name (default `admin`).
+- `SNAC_ADMIN_PASSWORD` - password for the admin user. When set and not empty,
+the user is created if missing and its password is set on **every start**, so a
+changed value works after a redeploy. When empty, the password is not changed.
+- `SNAC_EXTRA_USERS` - optional list like `alice:pass1,bob:pass2`. Each user is
+created if missing and its password is set on every start. Empty entries are
+ignored. Malformed entries are ignored with a log line.
+
+On every start the entrypoint also writes `/data/data/style.css` from
+`/usr/local/share/snac/style.css` in the image when `style.css` is missing. It
+never replaces an existing `style.css`.
